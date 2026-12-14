@@ -9180,7 +9180,7 @@ let draft = null;                         // shape being drawn
 let activeKey = 65536, gridUm = 0.1, pathWUm = 1, placeCell = null;
 const extraKeys = new Set();
 let undoStack = [], redoStack = [];
-let lastMs = 0, rafId = 0, timer = 0, ovRaf = 0;
+let lastMs = 0, rafId = 0, timer = 0, ovRaf = 0, fullT = 0, wheelAt = 0;
 let C = {};
 let I0 = 0, I1 = -1, J0 = 0, J1 = -1, RA = 0, RB = -1, qBudget = Infinity;
 
@@ -9398,9 +9398,10 @@ function drawCell(cell, a, b, c, d, e, f, depth) {
   else if (R.base.n) drawRefs(R.base, 0, R.base.n, X);
   if (R.tail.n) drawRefs(R.tail, 0, R.tail.n, X);
 }
-function render() {
+function render(fast) {     // fast: outlines only, used right after a pan or zoom while the full picture waits
   if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
   if (timer) { clearTimeout(timer); timer = 0; }
+  if (!fast && fullT) { clearTimeout(fullT); fullT = 0; }
   const W = geo.width, H = geo.height;
   g.setTransform(1, 0, 0, 1, 0, 0); g.globalAlpha = 1;
   g.fillStyle = C.canvas; g.fillRect(0, 0, W, H);
@@ -9422,22 +9423,24 @@ function render() {
   g.lineJoin = 'bevel'; g.lineWidth = dpr;
   const chipS = q5ChipScreen(k, W, H);
   for (const st of active) {
-    if (st.inv && fillOn && chipS) {
+    if (st.inv && fillOn && chipS && !fast) {
+      sg.setTransform(1 / dpr, 0, 0, 1 / dpr, 0, 0);
       sg.clearRect(0, 0, W, H); sg.globalCompositeOperation = 'source-over'; sg.fillStyle = st.color;
       sg.fillRect(chipS[0], chipS[1], chipS[2], chipS[3]);
       sg.globalCompositeOperation = 'destination-out';
       for (const p of st.chunks) sg.fill(p);
       if (st.rects) { const r = st.rects; for (let i = 0; i < r.length; i += 4) sg.fillRect(r[i], r[i + 1], r[i + 2], r[i + 3]); }
       sg.globalCompositeOperation = 'source-over';
-      g.globalAlpha = 0.55; g.drawImage(scratch, 0, 0); g.globalAlpha = 1;
+      g.globalAlpha = 0.55; g.drawImage(scratch, 0, 0, W, H); g.globalAlpha = 1;
       g.strokeStyle = st.color; g.globalAlpha = 0.5; for (const p of st.chunks) g.stroke(p); g.globalAlpha = 1;
       st.path = null; st.chunks = null; st.rects = null; st.rectsL = null; st.lp = null;
       continue;
     }
-    if (fillOn && st.nv + st.chunks.length > 1) {
+    if (fillOn && !fast && st.nv + st.chunks.length > 1) {
+      sg.setTransform(1 / dpr, 0, 0, 1 / dpr, 0, 0);
       sg.clearRect(0, 0, W, H); sg.fillStyle = st.color;
       for (const p of st.chunks) sg.fill(p);
-      g.globalAlpha = st.line ? 0 : 0.4; g.drawImage(scratch, 0, 0); g.globalAlpha = 1;
+      g.globalAlpha = st.line ? 0 : 0.4; g.drawImage(scratch, 0, 0, W, H); g.globalAlpha = 1;
     }
     g.strokeStyle = st.color; g.fillStyle = st.color;
     for (const p of st.chunks) g.stroke(p);
@@ -9462,6 +9465,7 @@ function render() {
     for (const t of labels) { g.fillStyle = t.color; g.fillRect(t.x - dpr, t.y - dpr, 2 * dpr, 2 * dpr); g.fillText(t.s, t.x + 3 * dpr, t.y - 3 * dpr); }
   }
   rendered = { cx: view.cx, cy: view.cy, s: view.s };
+  if (fast) return;
   lastMs = performance.now() - t0;
   $('stPerf').textContent = stat.toLocaleString() + ' shapes · ' + lastMs.toFixed(0) + ' ms';
 }
@@ -9471,15 +9475,26 @@ function viewChanged() {
     geo.style.transform = 'translate(' + tx + 'px,' + ty + 'px) scale(' + k + ')';
   }
   overlay();
-  if (lastMs < 28) { if (!rafId) rafId = requestAnimationFrame(() => { rafId = 0; render(); }); }
-  else { clearTimeout(timer); timer = setTimeout(() => { timer = 0; render(); }, 90); }
+  // A picture that draws within a frame follows the finger live. A slower one is only slid and scaled while a finger
+  // or the wheel is moving; it is drawn once the gesture stops, outlines first, fills a moment later, so a long
+  // drawing never lands in the middle of a gesture and makes the next touches jump.
+  if (lastMs < 20) { if (!rafId) rafId = requestAnimationFrame(() => { rafId = 0; render(); }); return; }
+  clearTimeout(timer); timer = setTimeout(settle, gestureOn() ? 160 : 90);
+}
+const gestureOn = () => ptrs.size > 0 || Q.ptrs.size > 0 || performance.now() - wheelAt < 140;
+function settle() {
+  timer = 0;
+  if (gestureOn()) { timer = setTimeout(settle, 120); return; }
+  render(true);
+  clearTimeout(fullT); fullT = setTimeout(() => { fullT = 0; if (gestureOn()) { timer = setTimeout(settle, 120); return; } render(); }, 260);
 }
 function redraw() { if (!rafId) rafId = requestAnimationFrame(() => { rafId = 0; render(); }); overlay(); }
 function resize() {
   const r = stage.getBoundingClientRect();
   cw = Math.max(50, Math.round(r.width)); ch = Math.max(50, Math.round(r.height));
   dpr = Math.min(2, window.devicePixelRatio || 1);
-  for (const c of [geo, ov, scratch]) { c.width = Math.round(cw * dpr); c.height = Math.round(ch * dpr); }
+  for (const c of [geo, ov]) { c.width = Math.round(cw * dpr); c.height = Math.round(ch * dpr); }
+  scratch.width = cw; scratch.height = ch;      // fills are see-through, so they are drawn at 1 px per CSS pixel and stretched: up to 4× fewer pixels to fill
   render(); drawOverlay();
 }
 function fit() {
@@ -10004,6 +10019,7 @@ ov.addEventListener('pointermove', (e) => {
 const pointerUp = (e) => {
   if (q5Pointer('up', e)) return;
   if (!ptrs.delete(e.pointerId)) return;
+  if (!ptrs.size && timer) { clearTimeout(timer); timer = setTimeout(settle, 0); }     // finger lifted: draw now
   const d = drag; drag = null; ov.classList.remove('grab');
   if (ptrs.size < 2) pinch = null;
   if (ptrs.size === 1) { const [p] = [...ptrs.values()]; drag = { x0: p[0], y0: p[1], lx: p[0], ly: p[1], moved: true, btn: 0, mode: 'pan', dx: 0, dy: 0, k: -1, pts: null }; return; }
@@ -10021,6 +10037,7 @@ ov.addEventListener('contextmenu', (e) => { e.preventDefault(); q5Context(e); })
 ov.addEventListener('wheel', (e) => {
   if (!top) return;
   e.preventDefault();
+  wheelAt = performance.now();
   const [x, y] = pos(e), dy = e.deltaMode === 1 ? e.deltaY * 33 : e.deltaY;
   zoomAt(x, y, Math.exp(-dy * (e.ctrlKey ? 0.01 : 0.0016)));
 }, { passive: false });
